@@ -1,22 +1,27 @@
 name: Publish standalone portfolio
 on:
+  schedule:
+    - cron: '27,57 * * * *'
   push:
     branches: [main]
   workflow_dispatch:
+concurrency:
+  group: pages
+  cancel-in-progress: false
 permissions:
   contents: read
-  pages: write
-  id-token: write
 jobs:
-  publish:
+  export:
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    environment: github-pages
+    outputs:
+      changed: ${{ steps.mirror.outputs.changed }}
     steps:
-      - name: Export public pages and assets
+      - name: Compare published versions and export changes
+        id: mirror
         run: |
           node --input-type=module <<'NODE'
-          import {mkdir, writeFile} from "node:fs/promises";
+          import {appendFile, mkdir, writeFile} from "node:fs/promises";
           import {dirname} from "node:path";
           import assert from "node:assert/strict";
           const origin="https://xieyu.wang";
@@ -27,7 +32,10 @@ jobs:
               try {
                 const r=await fetch(origin+path,{redirect:"error",signal:AbortSignal.timeout(20000)});
                 assert.equal(r.status,200,path+" "+r.status);
-                if(path.endsWith(".png")) return Buffer.from(await r.arrayBuffer());
+                if(/\.(png|jpe?g|webp|gif|avif)$/i.test(path)) {
+                  assert(r.headers.get("content-type")?.startsWith("image/"),path);
+                  return Buffer.from(await r.arrayBuffer());
+                }
                 const s=await r.text();
                 assert(!s.includes("chatgpt.site") && !/[\w.-]+@[\w.-]+\.[a-z]{2,}/i.test(s));
                 return s;
@@ -43,20 +51,37 @@ jobs:
             await mkdir(dirname("site"+file),{recursive:true});
             await writeFile("site"+file,s);
           }
+          // All pages in one vinext build share the same deployment ID.
+          const version=html=>html.match(/deploymentVersion\\":\\"([a-f0-9-]{36})\\"/i)?.[1];
+          const home=await read("/");
+          const build=version(home);
+          assert(build && home.includes("self.__VINEXT_RSC_DONE__=true"),"Incomplete source homepage");
+          if(process.env.GITHUB_EVENT_NAME!=="push") {
+            const live=await fetch(dest+"/",{redirect:"error",signal:AbortSignal.timeout(20000)});
+            assert(live.ok || live.status===404,"Pages returned "+live.status);
+            if(live.ok && version(await live.text())===build) {
+              console.log("Already synced: "+build+". Skipping upload and deployment.");
+              process.exit(0);
+            }
+          }
+          console.log("Exporting source build "+build);
           const map=await read("/sitemap.xml");
           const routes=[...map.matchAll(/<loc>https:\/\/xieyu\.wang([a-z0-9/-]+)<\/loc>/g)].map(m=>m[1]);
-          assert(routes.length>=58 && ["/","/zh","/resume","/zh/resume"].every(p=>routes.includes(p)));
+          assert(map.trimEnd().endsWith("</urlset>") && routes.length===map.split("<loc>").length-1);
+          assert(["/","/zh","/resume","/zh/resume"].every(p=>routes.includes(p)));
           routes.push("/search","/zh/search");
-          const assets=new Set(["/robots.txt","/sitemap.xml","/rss.xml","/zh/rss.xml","/og.png","/favicon.svg","/media/scistylebench-overview.png","/media/scistyleextractor-method.png"]);
+          const assets=new Set(["/robots.txt","/rss.xml","/zh/rss.xml","/og.png","/favicon.svg"]);
+          await save("/sitemap.xml",map);
           await save("/.nojekyll","");
           async function batch(list,fn){
             for(let n=0;n<list.length;n+=4) await Promise.all(list.slice(n,n+4).map(fn));
           }
           await batch(routes,async path=>{
-            let html=await read(path);
+            let html=path==="/"?home:await read(path);
             assert(html.includes("self.__VINEXT_RSC_DONE__=true"),path);
-            if(["/","/zh","/resume","/zh/resume"].includes(path)) assert(html.includes("AAAI 2027") && !html.includes("Poster"));
+            assert.equal(version(html),build,"Inconsistent build at "+path);
             for(const m of html.matchAll(/(?:href|src)="(\/assets\/[\w.-]+\.(?:css|js))"/g)) assets.add(m[1]);
+            for(const m of html.matchAll(/(?:href|src)="(\/media\/[\w./-]+\.(?:png|jpe?g|webp|gif|avif|svg))"/gi)) assets.add(m[1]);
             html=html.replace(/<script>\(function\(\)\{function c\(\).*?<\/script><\/body>/s,"</body>");
             html=html.replace(/href="(\/[a-z0-9/-]+[a-z0-9])"/g,'href="$1/"');
             await save(path==="/"?"/index.html":path+"/index.html",html);
@@ -80,14 +105,27 @@ jobs:
             await save(path,s);
           }
           for(let n=0;n<assets.size;n+=4) await Promise.all([...assets].slice(n,n+4).map(asset));
-          assert(assets.size>=26);
+          assert([".js",".css"].every(ext=>[...assets].some(path=>path.endsWith(ext))));
           for(const p of ["","/zh"]){
             const to=p+"/projects/inversion-guided-scientific-ideation/";
             await save(p+"/case-studies/inversion-guided-ideation/index.html",'<meta http-equiv="refresh" content="0;url='+to+'"><a href="'+to+'">Continue</a>');
           }
-          console.log(routes.length+" pages and "+assets.size+" supporting files");
+          assert.equal(version(await read("/")),build,"Source changed during export");
+          console.log(routes.length+" pages and "+(assets.size+1)+" supporting files");
+          await appendFile(process.env.GITHUB_OUTPUT,"changed=true\n");
           NODE
       - uses: actions/upload-pages-artifact@v4
+        if: steps.mirror.outputs.changed == 'true'
         with:
           path: site
+  publish:
+    needs: export
+    if: needs.export.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment: github-pages
+    steps:
       - uses: actions/deploy-pages@v4
