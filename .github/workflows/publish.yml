@@ -1,9 +1,5 @@
 name: Publish standalone portfolio
 on:
-  schedule:
-    - cron: '27,57 * * * *'
-  push:
-    branches: [main]
   workflow_dispatch:
 concurrency:
   group: pages
@@ -56,13 +52,11 @@ jobs:
           const home=await read("/");
           const build=version(home);
           assert(build && home.includes("self.__VINEXT_RSC_DONE__=true"),"Incomplete source homepage");
-          if(process.env.GITHUB_EVENT_NAME!=="push") {
-            const live=await fetch(dest+"/",{redirect:"error",signal:AbortSignal.timeout(20000)});
-            assert(live.ok || live.status===404,"Pages returned "+live.status);
-            if(live.ok && version(await live.text())===build) {
-              console.log("Already synced: "+build+". Skipping upload and deployment.");
-              process.exit(0);
-            }
+          const live=await fetch(dest+"/",{redirect:"error",signal:AbortSignal.timeout(20000)});
+          assert(live.ok || live.status===404,"Pages returned "+live.status);
+          if(live.ok && version(await live.text())===build) {
+            console.log("Already synced: "+build+". Skipping upload and deployment.");
+            process.exit(0);
           }
           console.log("Exporting source build "+build);
           const map=await read("/sitemap.xml");
